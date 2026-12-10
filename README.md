@@ -1,5 +1,7 @@
 # Hyprland Cursor Manager
 
+[![CI](https://github.com/wayback09/hyprland-cursor-manager/actions/workflows/ci.yml/badge.svg)](https://github.com/wayback09/hyprland-cursor-manager/actions/workflows/ci.yml)
+
 A small YAD GUI for importing, switching, and resizing cursor themes on
 Hyprland. It keeps both Hyprcursor and XCursor settings in sync, applies the
 cursor live, and saves the choice to `hyprland.conf`.
