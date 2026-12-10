@@ -1,0 +1,721 @@
+#!/usr/bin/env bash
+# Hyprland Cursor Manager
+# Import, switch and size Hyprland cursor themes with a small YAD GUI.
+# Copyright (c) 2026 wayback09
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+
+TITLE="Hyprland Cursor Manager"
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
+ICONS_DIR="$DATA_HOME/icons"
+HYPR_CONF="$CONFIG_HOME/hypr/hyprland.conf"
+LOG_FILE="$CACHE_HOME/cursor-manager.log"
+MIN_SIZE=8
+MAX_SIZE=96
+
+mkdir -p "$ICONS_DIR" "$CACHE_HOME" "$CONFIG_HOME/hypr"
+
+info() {
+    yad --title="$TITLE" --window-icon=input-mouse --image=dialog-information \
+        --button=OK:0 --width=460 --height=220 --wrap --no-markup \
+        --text="$1" >/dev/null 2>&1 || true
+}
+
+error() {
+    yad --title="$TITLE" --window-icon=input-mouse --image=dialog-error \
+        --button=OK:0 --width=520 --height=340 --wrap --no-markup \
+        --text="$1" >/dev/null 2>&1 || true
+}
+
+# Read a top-level `env = KEY,value` entry from hyprland.conf.
+read_conf_value() {
+    local key=$1
+    [[ -f "$HYPR_CONF" ]] || return 0
+    awk -v key="$key" '
+        $0 ~ "^[ \t]*env[ \t]*=[ \t]*" key "[ \t]*," {
+            line = $0
+            sub(/^[^,]*,/, "", line)
+            sub(/[ \t]*#.*$/, "", line)
+            gsub(/^[ \t]+|[ \t]+$/, "", line)
+            print line
+            exit
+        }
+    ' "$HYPR_CONF"
+}
+
+current_theme=$(read_conf_value HYPRCURSOR_THEME)
+[[ -n "$current_theme" ]] || current_theme=$(read_conf_value XCURSOR_THEME)
+current_size=$(read_conf_value HYPRCURSOR_SIZE)
+[[ -n "$current_size" ]] || current_size=$(read_conf_value XCURSOR_SIZE)
+[[ "$current_size" =~ ^[0-9]+$ ]] || current_size=24
+(( current_size >= MIN_SIZE && current_size <= MAX_SIZE )) || current_size=24
+
+valid_theme_name() {
+    local name=$1
+    [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._\ -]*$ ]] &&
+        [[ "$name" != "." && "$name" != ".." ]]
+}
+
+theme_format() {
+    local dir=$1 has_x=0 has_h=0
+    [[ -d "$dir/cursors" ]] && has_x=1
+    [[ -d "$dir/hyprcursors" ]] && has_h=1
+    if (( has_x && has_h )); then
+        printf 'XCursor + Hyprcursor'
+    elif (( has_h )); then
+        printf 'Hyprcursor'
+    elif (( has_x )); then
+        printf 'XCursor only'
+    else
+        printf 'Not a cursor theme'
+    fi
+}
+
+# Replace our managed entries, keeping the rest of hyprland.conf intact.
+save_settings() {
+    local theme=$1 size=$2 dir temp
+    dir=$(dirname "$HYPR_CONF")
+    mkdir -p "$dir"
+    temp=$(mktemp "$dir/.hyprland.conf.cursor.XXXXXX") || return 1
+    {
+        printf '# Cursor Manager settings (managed automatically)\n'
+        printf 'env = HYPRCURSOR_THEME,%s\n' "$theme"
+        printf 'env = HYPRCURSOR_SIZE,%s\n' "$size"
+        printf 'env = XCURSOR_THEME,%s\n' "$theme"
+        printf 'env = XCURSOR_SIZE,%s\n' "$size"
+        printf 'exec-once = sleep 2 && hyprctl setcursor "%s" %s\n\n' "$theme" "$size"
+        if [[ -f "$HYPR_CONF" ]]; then
+            awk '
+                !/^# Cursor Manager settings( \(managed automatically\))?$/ &&
+                !/^[[:space:]]*env[[:space:]]*=[[:space:]]*(HYPRCURSOR|XCURSOR)_(THEME|SIZE)[[:space:]]*,/ &&
+                !/^[[:space:]]*exec-once[[:space:]]*=[[:space:]]*sleep 2 && hyprctl setcursor /
+            ' "$HYPR_CONF"
+        fi
+    } >"$temp" || { rm -f "$temp"; return 1; }
+    chmod --reference="$HYPR_CONF" "$temp" 2>/dev/null || chmod 644 "$temp"
+    mv "$temp" "$HYPR_CONF"
+}
+
+apply_theme() {
+    local theme=$1 size=$2
+    valid_theme_name "$theme" || {
+        error "This theme name contains characters Hyprland cannot use safely. Your current cursor was not changed."
+        return 1
+    }
+    [[ -d "$ICONS_DIR/$theme" ]] || {
+        error "The theme folder no longer exists:\n$ICONS_DIR/$theme"
+        return 1
+    }
+    if [[ ! -d "$ICONS_DIR/$theme/hyprcursors" ]]; then
+        error "'$theme' has only XCursor files, so Hyprland cannot use it as the desktop cursor. Re-import it with the Import button so it can be converted to Hyprcursor. Your current cursor was not changed."
+        return 1
+    fi
+    [[ "$size" =~ ^[0-9]+$ ]] || size=$current_size
+    if ! hyprctl setcursor "$theme" "$size" >>"$LOG_FILE" 2>&1; then
+        error "Hyprland could not apply '$theme'. Make sure you are running this inside a Hyprland session. Your saved settings were left unchanged."
+        return 1
+    fi
+    if ! save_settings "$theme" "$size"; then
+        error "The cursor changed for this session, but ~/.config/hypr/hyprland.conf could not be updated, so the choice will not persist."
+        return 1
+    fi
+    current_theme=$theme
+    current_size=$size
+}
+
+# Find theme folders (parents of `cursors`/`hyprcursors`) below a directory.
+find_theme_roots() {
+    find "$1" -type d \( -name cursors -o -name hyprcursors \) \
+        -printf '%h\0' 2>/dev/null | sort -zu
+}
+
+# List theme folders inside an archive without unpacking the whole thing.
+# Prints NUL-separated paths relative to the archive root.
+list_archive_roots() {
+    local archive=$1
+    python3 - "$archive" <<'PY'
+import pathlib
+import sys
+import tarfile
+import zipfile
+
+archive = pathlib.Path(sys.argv[1])
+roots = set()
+markers = ("cursors", "hyprcursors")
+
+def add(name):
+    parts = pathlib.PurePosixPath(name.rstrip("/")).parts
+    if not parts:
+        return
+    if parts[-1] in markers:
+        root = "/".join(parts[:-1])
+        roots.add(root)
+        return
+    for index, part in enumerate(parts[:-1]):
+        if part in markers:
+            roots.add("/".join(parts[:index]))
+            return
+
+try:
+    if zipfile.is_zipfile(archive):
+        with zipfile.ZipFile(archive) as zf:
+            for name in zf.namelist():
+                add(name)
+    elif tarfile.is_tarfile(archive):
+        with tarfile.open(archive, "r:*") as tf:
+            for item in tf.getmembers():
+                add(item.name)
+    else:
+        raise ValueError("unsupported archive format; use ZIP, TAR, TAR.GZ, TAR.XZ or TAR.BZ2")
+except (ValueError, OSError, tarfile.TarError, zipfile.BadZipFile) as exc:
+    print(str(exc), file=sys.stderr)
+    sys.exit(1)
+
+for root in sorted(roots):
+    sys.stdout.buffer.write(root.encode("utf-8", "surrogateescape") + b"\0")
+PY
+}
+
+# Safely unpack ZIP/TAR archives without allowing paths outside the target.
+# With a third argument, only that subtree is extracted and its prefix is stripped.
+safe_extract_archive() {
+    local archive=$1 destination=$2 prefix=${3:-}
+    python3 - "$archive" "$destination" "$prefix" <<'PY'
+import os
+import pathlib
+import stat
+import sys
+import tarfile
+import zipfile
+
+archive = pathlib.Path(sys.argv[1])
+root = pathlib.Path(sys.argv[2]).resolve()
+prefix = tuple(part for part in sys.argv[3].split("/") if part)
+
+def relative_parts(name):
+    relative = pathlib.PurePosixPath(name)
+    if relative.is_absolute() or any(part == ".." for part in relative.parts):
+        raise ValueError("the archive contains an unsafe path")
+    parts = relative.parts
+    if prefix:
+        if len(parts) < len(prefix) or parts[:len(prefix)] != prefix:
+            return None
+        parts = parts[len(prefix):]
+    return parts
+
+def target(parts):
+    result = (root / pathlib.Path(*parts)).resolve()
+    if result != root and root not in result.parents:
+        raise ValueError("the archive contains an unsafe path")
+    return result
+
+def extract():
+    if zipfile.is_zipfile(archive):
+        with zipfile.ZipFile(archive) as zf:
+            links = []
+            for item in zf.infolist():
+                parts = relative_parts(item.filename)
+                if parts is None or not parts:
+                    continue
+                out = target(parts)
+                mode = item.external_attr >> 16
+                if stat.S_ISLNK(mode):
+                    links.append((item, out))
+                elif item.is_dir():
+                    out.mkdir(parents=True, exist_ok=True)
+                else:
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(item) as src, open(out, "wb") as dst:
+                        while chunk := src.read(1024 * 1024):
+                            dst.write(chunk)
+            for item, out in links:
+                linkname = os.fsdecode(zf.read(item))
+                resolved = (out.parent / linkname).resolve()
+                if resolved != root and root not in resolved.parents:
+                    raise ValueError("the archive contains a symlink that points outside the theme")
+            for item, out in links:
+                linkname = os.fsdecode(zf.read(item))
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.symlink_to(linkname)
+    elif tarfile.is_tarfile(archive):
+        with tarfile.open(archive, "r:*") as tf:
+            members = []
+            for item in tf.getmembers():
+                parts = relative_parts(item.name)
+                if parts is None or not parts:
+                    continue
+                members.append((item, parts))
+            for item, parts in members:
+                out = target(parts)
+                if item.isdev() or item.isfifo():
+                    raise ValueError("the archive contains device or FIFO entries, which are not supported")
+                if item.issym():
+                    resolved = (out.parent / item.linkname).resolve()
+                    if resolved != root and root not in resolved.parents:
+                        raise ValueError("the archive contains a symlink that points outside the theme")
+                elif item.islnk():
+                    link_parts = relative_parts(item.linkname)
+                    if link_parts is None or not link_parts:
+                        raise ValueError("the archive contains a hard link that points outside the theme")
+                    target(link_parts)
+            for item, parts in members:
+                out = target(parts)
+                if item.isdir():
+                    out.mkdir(parents=True, exist_ok=True)
+                elif item.isfile():
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    src = tf.extractfile(item)
+                    if src is None:
+                        raise ValueError("could not read a file from the archive")
+                    with src, open(out, "wb") as dst:
+                        while chunk := src.read(1024 * 1024):
+                            dst.write(chunk)
+            # Links are created last so regular files can never be written through them.
+            for item, parts in members:
+                out = target(parts)
+                if item.issym():
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    out.symlink_to(item.linkname)
+                elif item.islnk():
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    source = target(relative_parts(item.linkname))
+                    if not source.exists():
+                        raise ValueError("the archive contains a broken hard link")
+                    os.link(source, out)
+    else:
+        raise ValueError("unsupported archive format; use ZIP, TAR, TAR.GZ, TAR.XZ or TAR.BZ2")
+
+
+try:
+    extract()
+except (ValueError, OSError, tarfile.TarError, zipfile.BadZipFile) as exc:
+    print(str(exc), file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+# Show a one-column chooser and return the selected row text.
+choose_cursor_theme() {
+    local choice
+    if ! choice=$(yad --list --title="Choose cursor theme" --separator='|' \
+        --text="This source contains more than one cursor theme. Choose the one to import:" \
+        --column="Cursor theme" --print-column=1 \
+        --width=640 --height=420 --center \
+        --button="Import":0 --button=Cancel:1 "$@" 2>/dev/null); then
+        return 1
+    fi
+    # yad may append a trailing separator. Only one column is printed here.
+    choice=${choice%|}
+    [[ -n "$choice" ]] || return 1
+    printf '%s\n' "$choice"
+}
+
+package_hint() {
+    local id=""
+    if [[ -r /etc/os-release ]]; then
+        id=$(awk -F= '$1 == "ID" { gsub(/"/, "", $2); print $2; exit }' /etc/os-release)
+    fi
+    case "$id" in
+        debian)
+            if grep -q '^VERSION_CODENAME=trixie$' /etc/os-release 2>/dev/null; then
+                printf 'sudo apt install -t trixie-backports hyprcursor-util xcur2png'
+            else
+                printf 'sudo apt install hyprcursor-util xcur2png'
+            fi
+            ;;
+        arch|cachyos|endeavouros)
+            printf 'sudo pacman -S hyprcursor xcur2png'
+            ;;
+        fedora)
+            printf 'sudo dnf install hyprcursor-util xcur2png'
+            ;;
+        *)
+            printf 'Install the hyprcursor-util and xcur2png packages, or build hyprcursor-util from https://github.com/hyprwm/hyprcursor'
+            ;;
+    esac
+}
+
+missing_converter_message() {
+    local name=$1
+    cat <<EOF
+'$name' contains only XCursor files. Hyprland needs a Hyprcursor version to change the desktop cursor; without it, only XWayland apps such as Waybar would change.
+
+Install hyprcursor-util and its xcur2png dependency, then import again:
+
+$(package_hint)
+
+Nothing was installed and your current cursor was not changed.
+EOF
+}
+
+# Convert an XCursor theme to a compiled Hyprcursor theme.
+convert_theme() {
+    local root=$1 work=$2 name=$3 out source compiled
+    out="$work/converted"
+    mkdir -p "$out"
+    if ! command -v hyprcursor-util >/dev/null 2>&1; then
+        error "$(missing_converter_message "$name")"
+        return 1
+    fi
+    if ! command -v xcur2png >/dev/null 2>&1; then
+        error "hyprcursor-util is installed, but xcur2png is missing. hyprcursor-util needs xcur2png to read XCursor files.
+
+$(package_hint)
+
+Nothing was installed and your current cursor was not changed."
+        return 1
+    fi
+    if ! hyprcursor-util --extract "$root" --output "$out" >>"$LOG_FILE" 2>&1; then
+        error "hyprcursor-util could not read the XCursor files in '$name'. Make sure the theme is valid, then try again. Nothing was installed."
+        return 1
+    fi
+    source=$(find "$out" -mindepth 1 -maxdepth 1 -type d -name 'extracted_*' -print -quit)
+    if [[ -z "$source" || ! -f "$source/manifest.hl" ]]; then
+        error "hyprcursor-util extracted '$name' but did not produce a usable working theme. Nothing was installed."
+        return 1
+    fi
+    python3 - "$source/manifest.hl" "$name" <<'PY'
+import re
+import sys
+
+path, name = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as handle:
+    text = handle.read()
+text = re.sub(r"(?m)^name\s*=.*$", "name = " + name, text)
+text = re.sub(
+    r"(?m)^description\s*=.*$",
+    "description = Converted from XCursor by Hyprland Cursor Manager",
+    text,
+)
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write(text)
+PY
+    if ! hyprcursor-util --create "$source" --output "$out" >>"$LOG_FILE" 2>&1; then
+        error "hyprcursor-util could not convert '$name' into Hyprcursor format. Nothing was installed."
+        return 1
+    fi
+    compiled=$(find "$out" -mindepth 1 -maxdepth 1 -type d -name 'theme_*' -print -quit)
+    if [[ -z "$compiled" || ! -d "$compiled/hyprcursors" || ! -f "$compiled/manifest.hl" ]]; then
+        error "hyprcursor-util finished but did not produce a usable Hyprcursor theme. Nothing was installed."
+        return 1
+    fi
+    printf '%s\n' "$compiled"
+}
+
+pick_import_source() {
+    local kind source
+    if ! kind=$(yad --list --title="Import cursor theme" \
+        --text="Where should the theme come from?" --column="Import from" \
+        --print-column=1 --width=440 --height=230 --center \
+        --button="Continue":0 --button=Cancel:1 \
+        "Theme folder" "Theme archive"); then
+        return 1
+    fi
+    # Some yad versions append the separator to the last printed column.
+    kind=${kind%%|*}
+    case "$kind" in
+        "Theme folder")
+            source=$(yad --file --directory --title="Choose a cursor theme folder" \
+                --filename="$HOME/Downloads" --width=800 --height=560) || return 1
+            ;;
+        "Theme archive")
+            source=$(yad --file --title="Choose a cursor theme archive" \
+                --filename="$HOME/Downloads" --width=800 --height=560 \
+                --file-filter="Cursor theme archives | *.zip *.tar *.tar.gz *.tgz *.tar.xz *.txz *.tar.bz2 *.tbz2" \
+                --file-filter="All files | *") || return 1
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    [[ -n "$source" ]] || return 1
+    printf '%s\n' "$source"
+}
+
+import_theme() {
+    local source work base root rel name dest has_x has_h compiled stage reason
+    source=$(pick_import_source) || return 0
+    [[ -n "$source" ]] || return 0
+    [[ "$source" == "/" ]] || source=${source%/}
+
+    work=$(mktemp -d "${TMPDIR:-/tmp}/cursor-import.XXXXXX") || {
+        error "Could not create a temporary folder for the import."
+        return 1
+    }
+
+    local -a roots=() relative=() display=()
+    local i item chosen_name
+
+    if [[ -d "$source" ]]; then
+        base=$source
+        while IFS= read -r -d '' item; do
+            roots+=("$item")
+            if [[ "$item" == "$base" ]]; then
+                rel=${item##*/}
+            else
+                rel=${item#"$base"/}
+            fi
+            relative+=("$rel")
+            if [[ -n "$rel" ]]; then
+                display+=("$rel")
+            else
+                display+=(".")
+            fi
+        done < <(find_theme_roots "$base")
+
+        if (( ${#roots[@]} == 0 )); then
+            rm -rf "$work"
+            error "No cursor theme was found. Choose a theme folder, or an archive containing a 'cursors' or 'hyprcursors' directory."
+            return 1
+        fi
+        if (( ${#roots[@]} == 1 )); then
+            root=${roots[0]}
+            rel=${relative[0]}
+        else
+            chosen_name=$(choose_cursor_theme "${display[@]}") || {
+                rm -rf "$work"
+                return 0
+            }
+            root=""
+            for i in "${!display[@]}"; do
+                if [[ "${display[i]}" == "$chosen_name" ]]; then
+                    root=${roots[i]}
+                    rel=${relative[i]}
+                    break
+                fi
+            done
+            if [[ -z "$root" ]]; then
+                rm -rf "$work"
+                error "Could not identify the theme you selected. Nothing was imported."
+                return 1
+            fi
+        fi
+    else
+        if ! list_archive_roots "$source" >"$work/roots" 2>"$work/list-error"; then
+            reason=$(cat "$work/list-error" 2>/dev/null || true)
+            rm -rf "$work"
+            error "Could not read this archive.
+
+${reason:-The file is not a supported cursor theme archive.}"
+            return 1
+        fi
+        mapfile -d '' -t relative <"$work/roots"
+
+        if (( ${#relative[@]} == 0 )); then
+            rm -rf "$work"
+            error "No cursor theme was found in this archive. Look for an archive containing a 'cursors' or 'hyprcursors' directory."
+            return 1
+        fi
+        for i in "${!relative[@]}"; do
+            if [[ -n "${relative[i]}" ]]; then
+                display+=("${relative[i]}")
+            else
+                display+=(".")
+            fi
+        done
+        if (( ${#relative[@]} == 1 )); then
+            rel=${relative[0]}
+        else
+            chosen_name=$(choose_cursor_theme "${display[@]}") || {
+                rm -rf "$work"
+                return 0
+            }
+            rel=""
+            local found=0
+            for i in "${!display[@]}"; do
+                if [[ "${display[i]}" == "$chosen_name" ]]; then
+                    rel=${relative[i]}
+                    found=1
+                    break
+                fi
+            done
+            if (( ! found )); then
+                rm -rf "$work"
+                error "Could not identify the theme you selected. Nothing was imported."
+                return 1
+            fi
+        fi
+        if ! safe_extract_archive "$source" "$work/theme" "$rel" 2>"$work/extract-error"; then
+            reason=$(cat "$work/extract-error" 2>/dev/null || true)
+            rm -rf "$work"
+            error "Could not import this archive.
+
+${reason:-The file is not a supported cursor theme archive.}"
+            return 1
+        fi
+        root="$work/theme"
+    fi
+
+    if [[ -z "$rel" ]]; then
+        # The theme sat at the archive root, so name it after the archive.
+        name=${source##*/}
+        name=${name%%.*}
+    else
+        name=${rel##*/}
+    fi
+    if ! valid_theme_name "$name"; then
+        rm -rf "$work"
+        error "The theme folder name must use letters, numbers, spaces, dots, underscores, or hyphens, and cannot begin with a dot. Nothing was installed."
+        return 1
+    fi
+
+    if [[ ! -d "$root/cursors" && ! -d "$root/hyprcursors" ]]; then
+        rm -rf "$work"
+        error "The selected theme no longer contains a 'cursors' or 'hyprcursors' folder. Nothing was installed."
+        return 1
+    fi
+
+    dest="$ICONS_DIR/$name"
+    if [[ -e "$dest" ]]; then
+        rm -rf "$work"
+        error "A theme named '$name' is already installed. Remove or rename the installed theme first, then import again. Nothing was changed."
+        return 1
+    fi
+
+    has_x=0
+    has_h=0
+    [[ -d "$root/cursors" ]] && has_x=1
+    [[ -d "$root/hyprcursors" ]] && has_h=1
+
+    if (( has_x && !has_h )); then
+        compiled=$(convert_theme "$root" "$work" "$name") || {
+            rm -rf "$work"
+            return 1
+        }
+        stage="$work/ready"
+        mkdir -p "$stage"
+        if ! cp -a "$root/." "$stage/" \
+            || ! cp -a "$compiled/manifest.hl" "$stage/manifest.hl" \
+            || ! cp -a "$compiled/hyprcursors" "$stage/hyprcursors"; then
+            rm -rf "$work"
+            error "Could not prepare the converted theme for installation. Nothing was installed."
+            return 1
+        fi
+        root=$stage
+    fi
+
+    stage=$(mktemp -d "$ICONS_DIR/.cursor-import.XXXXXX") || {
+        rm -rf "$work"
+        error "Could not create a staging folder in $ICONS_DIR."
+        return 1
+    }
+    chmod --reference="$root" "$stage" 2>/dev/null || chmod 755 "$stage"
+    if ! cp -a "$root/." "$stage/"; then
+        rm -rf "$stage" "$work"
+        error "Could not copy the theme into $ICONS_DIR. Nothing was changed."
+        return 1
+    fi
+    if ! mv "$stage" "$dest"; then
+        rm -rf "$stage" "$work"
+        error "Could not finish installing '$name'. Nothing was changed."
+        return 1
+    fi
+    rm -rf "$work"
+
+    if (( has_x && has_h )); then
+        info "Imported '$name' with both XCursor and Hyprcursor files. It is installed; select it and press Apply to use it."
+    elif (( has_x )); then
+        info "Imported '$name' and converted it to Hyprcursor. It is installed; select it and press Apply to use it."
+    else
+        info "Imported '$name' with Hyprcursor files. It is installed; select it and press Apply to use it."
+    fi
+}
+
+choose_size() {
+    local size
+    if [[ -z "$current_theme" ]]; then
+        error "Select a theme and press Apply first, then choose a size."
+        return 0
+    fi
+    if ! size=$(yad --scale --title="Cursor size" \
+        --text="Cursor size for $current_theme" --no-markup \
+        --min-value=$MIN_SIZE --max-value=$MAX_SIZE --step=1 --value="$current_size" \
+        --width=480 --center --button=Cancel:1 --button=Apply:0); then
+        return 0
+    fi
+    size=${size%%.*}
+    [[ "$size" =~ ^[0-9]+$ ]] || return 0
+    (( size >= MIN_SIZE && size <= MAX_SIZE )) || return 0
+    apply_theme "$current_theme" "$size" || true
+}
+
+main() {
+    local -a names=() formats=() data=()
+    local dir name format status chosen answer i text
+    while true; do
+        names=()
+        formats=()
+        data=()
+        while IFS= read -r -d '' dir; do
+            name=${dir##*/}
+            [[ "$name" == .* ]] && continue
+            format=$(theme_format "$dir")
+            [[ "$format" == "Not a cursor theme" ]] && continue
+            names+=("$name")
+            formats+=("$format")
+        done < <(find "$ICONS_DIR" -mindepth 1 -maxdepth 1 -type d -print0 | sort -z)
+
+        for i in "${!names[@]}"; do
+            status=""
+            if [[ "${names[i]}" == "$current_theme" ]]; then
+                status="Active"
+            fi
+            data+=("${names[i]}" "${formats[i]}" "$status")
+        done
+
+        text="Current cursor: ${current_theme:-none} at ${current_size}px"
+        if [[ ${#names[@]} -eq 0 ]]; then
+            text+=" — no themes found, use Import to add one"
+        fi
+
+        if chosen=$(yad --list --title="$TITLE" --window-icon=input-mouse --separator='|' \
+            --text="$text" --column="Theme" --column="Format" --column="Status" \
+            --print-column=1 --width=680 --height=430 --center \
+            --button="Apply":0 --button="Import…":2 --button="Size…":3 --button="Close":1 \
+            "${data[@]}"); then
+            answer=0
+            chosen=${chosen%%|*}
+        else
+            answer=$?
+        fi
+
+        case "$answer" in
+            0)
+                if [[ -n "$chosen" ]]; then
+                    apply_theme "$chosen" "$current_size" || true
+                else
+                    info "Select a theme in the list first."
+                fi
+                ;;
+            2)
+                import_theme || true
+                ;;
+            3)
+                choose_size
+                ;;
+            *)
+                exit 0
+                ;;
+        esac
+    done
+}
+
+run_main() {
+    exec 2>>"$LOG_FILE"
+
+    # Keep a second launch from racing the first one's saved settings.
+    exec 9>"$CACHE_HOME/cursor-manager.lock"
+    if ! flock -n 9; then
+        yad --title="$TITLE" --image=dialog-information --button=OK:0 --width=420 --wrap \
+            --no-markup --text="Hyprland Cursor Manager is already open." >/dev/null 2>&1 || true
+        exit 0
+    fi
+
+    main "$@"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    run_main "$@"
+fi

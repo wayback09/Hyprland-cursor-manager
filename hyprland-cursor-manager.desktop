@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Name=Hyprland Cursor Manager
+Comment=Import and switch Hyprland cursor themes
+Exec=cursor-manager
+TryExec=cursor-manager
+Icon=input-mouse
+Terminal=false
+Type=Application
+Categories=Settings;DesktopSettings;
+Keywords=cursor;theme;hyprland;appearance;
+StartupNotify=true
