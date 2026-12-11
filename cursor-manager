@@ -113,6 +113,9 @@ apply_theme() {
         return 1
     fi
     [[ "$size" =~ ^[0-9]+$ ]] || size=$current_size
+    # Repair themes converted before this check existed, and any prebuilt
+    # Hyprcursor theme whose metadata disagrees with its PNGs.
+    fix_hyprcursor_metadata "$ICONS_DIR/$theme"
     if ! hyprctl setcursor "$theme" "$size" >>"$LOG_FILE" 2>&1; then
         error "Hyprland could not apply '$theme'. Make sure you are running this inside a Hyprland session. Your saved settings were left unchanged."
         return 1
@@ -348,6 +351,105 @@ $(package_hint)
 
 Nothing was installed and your current cursor was not changed.
 EOF
+}
+
+# hyprcursor-util copies the XCursor nominal size into each meta.hl, but
+# xcur2png can extract PNGs at a larger resolution than that nominal size
+# (X allows this). Hyprland trusts the declared size when it allocates the
+# cursor surface, so shapes that reach the edge of the image - text, hand and
+# resize cursors - end up cropped. Replace every define_size with the real
+# PNG dimensions so the compiled theme is internally consistent.
+fix_hyprcursor_metadata() {
+    local dir=$1
+    [[ -d "$dir/hyprcursors" ]] || return 0
+    python3 - "$dir" >>"$LOG_FILE" 2>&1 <<'PY' || true
+import struct
+import sys
+import zipfile
+from pathlib import Path
+
+theme = Path(sys.argv[1])
+cursor_dir = theme / "hyprcursors"
+if not cursor_dir.is_dir():
+    raise SystemExit(0)
+
+
+def png_size(data):
+    if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    length = struct.unpack(">I", data[8:12])[0]
+    if data[12:16] != b"IHDR" or length < 8:
+        return None
+    return struct.unpack(">II", data[16:24])
+
+
+corrected_files = 0
+corrected_sizes = 0
+for hlc in sorted(cursor_dir.glob("*.hlc")):
+    try:
+        with zipfile.ZipFile(hlc) as archive:
+            entries = [(info.filename, archive.read(info)) for info in archive.infolist()]
+    except (OSError, zipfile.BadZipFile):
+        continue
+
+    names = dict(entries)
+    if "meta.hl" not in names:
+        continue
+    try:
+        meta = names["meta.hl"].decode("utf-8")
+    except UnicodeDecodeError:
+        continue
+
+    changed = 0
+    output = []
+    for line in meta.splitlines():
+        body, marker, comment = line.partition("#")
+        parts = [part.strip() for part in body.split(",")]
+        if len(parts) < 3 or not parts[0].startswith("define_size"):
+            output.append(line)
+            continue
+        try:
+            declared = int(parts[0].split("=", 1)[1])
+        except (IndexError, ValueError):
+            output.append(line)
+            continue
+        filename = parts[1]
+        if not filename.lower().endswith(".png") or filename not in names:
+            output.append(line)
+            continue
+        dimensions = png_size(names[filename])
+        if dimensions is None:
+            output.append(line)
+            continue
+        actual = max(dimensions)
+        if actual != declared:
+            parts[0] = "define_size = %d" % actual
+            line = ", ".join(parts)
+            if marker:
+                line += "  #" + comment
+            changed += 1
+        output.append(line)
+
+    if not changed:
+        continue
+
+    names["meta.hl"] = ("\n".join(output) + "\n").encode("utf-8")
+    temp = hlc.with_name(hlc.name + ".tmp")
+    try:
+        with zipfile.ZipFile(temp, "w", zipfile.ZIP_DEFLATED) as archive:
+            for name, data in names.items():
+                archive.writestr(name, data)
+        temp.replace(hlc)
+    except OSError:
+        temp.unlink(missing_ok=True)
+        continue
+    corrected_files += 1
+    corrected_sizes += changed
+
+if corrected_files:
+    print(f"Corrected Hyprcursor size metadata in {corrected_files} shape(s) under {cursor_dir}")
+PY
+    return 0
 }
 
 # Convert an XCursor theme to a compiled Hyprcursor theme.
@@ -595,6 +697,8 @@ ${reason:-The file is not a supported cursor theme archive.}"
         fi
         root=$stage
     fi
+
+    fix_hyprcursor_metadata "$root"
 
     stage=$(mktemp -d "$ICONS_DIR/.cursor-import.XXXXXX") || {
         rm -rf "$work"

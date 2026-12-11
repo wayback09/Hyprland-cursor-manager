@@ -18,13 +18,17 @@ cursor live, and saves the choice to `hyprland.conf`.
 - Preserves themes that ship both `cursors/` and `hyprcursors/`.
 - Converts XCursor-only themes with `hyprcursor-util` when it is available, and
   explains how to install it when it is not.
+- Repairs Hyprcursor size metadata that disagrees with the packed PNGs, which
+  otherwise crops text, hand and resize cursors in Hyprland.
 - Applies changes immediately with `hyprctl setcursor`.
 - Persists `HYPRCURSOR_THEME`, `HYPRCURSOR_SIZE`, `XCURSOR_THEME`, and
   `XCURSOR_SIZE` in `hyprland.conf`.
 - Changes cursor size with an 8–96 px scale, defaulting to the current size
   (normally 24 px).
 - Prevents two instances from racing each other.
-- Never installs system packages and never edits your theme files.
+- Never installs system packages. The only theme-file change it makes is
+  correcting generated Hyprcursor size metadata, which stops text, hand and
+  resize cursors from being cropped; XCursor artwork is never modified.
 
 ## Requirements
 
@@ -140,12 +144,22 @@ only has `cursors/`, the app runs `hyprcursor-util` to convert it. If the tool
 is missing, the import is blocked and instructions are shown. Nothing is
 installed and the current cursor is left unchanged.
 
+XCursor themes may declare one nominal size while packing a larger image, and
+`hyprcursor-util` copies that nominal size into the generated `meta.hl`. Hyprland
+then allocates a surface using the declared size but draws the larger image into
+it, which shaves pixels off shapes that touch the image edge. After conversion,
+and whenever a theme is applied, the app rewrites those `define_size` values to
+the real PNG dimensions. Prebuilt Hyprcursor themes are checked the same way.
+
 ## Troubleshooting
 
 - **“Hyprland could not apply…”** — run the app inside a Hyprland session so
   `hyprctl` can reach the compositor. Settings are not changed on failure.
 - **Theme has only XCursor files** — install `hyprcursor-util` and `xcur2png`,
   then import the theme again.
+- **Text, hand or resize cursors look cut off** — apply the theme again; the app
+  repairs Hyprcursor size metadata that disagrees with its PNGs. Apps that were
+  already running may keep the old cursor until they are restarted.
 - **Already open** — the app uses a lock in `~/.cache`; close the existing
   window and retry.
 - **Diagnostics** — conversion and `hyprctl` output is appended to
@@ -172,7 +186,7 @@ bash -n cursor-manager
 
 The smoke tests do not open a window and do not touch your real cursor
 settings. They build temporary themes and archives, then check archive
-inspection and safe extraction.
+inspection, safe extraction and Hyprcursor metadata repair.
 
 ## License
 

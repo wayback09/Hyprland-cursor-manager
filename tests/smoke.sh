@@ -83,4 +83,59 @@ if safe_extract_archive "$tmp/evil.zip" "$tmp/evil-out" "Linux/a" 2>"$tmp/evil.e
 fi
 grep -q "outside the theme" "$tmp/evil.err" || fail "unexpected escaping-symlink error"
 
+# Hyprcursor metadata repair: define_size must match the real PNG dimensions.
+python3 - "$tmp/meta-theme" <<'PY'
+import struct
+import sys
+import zipfile
+import zlib
+from pathlib import Path
+
+theme = Path(sys.argv[1])
+cursor_dir = theme / "hyprcursors"
+cursor_dir.mkdir(parents=True)
+
+
+def png(width, height):
+    raw = b"".join(b"\x00" + b"\x00\x00\x00\x00" * width for _ in range(height))
+
+    def chunk(kind, data):
+        body = struct.pack(">I", len(data)) + kind + data
+        return body + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
+
+
+image = png(24, 24)
+meta = (
+    "resize_algorithm = none\n"
+    "hotspot_x = 0.5\n"
+    "hotspot_y = 0.5\n"
+    "\n"
+    "define_size = 16, a.png, 50\n"
+    "define_size = 32, b.png, 50  # hand\n"
+    "define_override = pointer\n"
+)
+with zipfile.ZipFile(cursor_dir / "text.hlc", "w") as archive:
+    archive.writestr("meta.hl", meta)
+    archive.writestr("a.png", image)
+    archive.writestr("b.png", image)
+PY
+
+fix_hyprcursor_metadata "$tmp/meta-theme"
+repaired=$(unzip -p "$tmp/meta-theme/hyprcursors/text.hlc" meta.hl)
+grep -q '^define_size = 24, a.png, 50$' <<<"$repaired" || fail "smaller declared size was not corrected"
+grep -q '^define_size = 24, b.png, 50  # hand$' <<<"$repaired" || fail "larger declared size or comment was not corrected"
+grep -q '^define_override = pointer$' <<<"$repaired" || fail "metadata repair dropped an unrelated line"
+
+# Repair is idempotent.
+fix_hyprcursor_metadata "$tmp/meta-theme"
+repaired_again=$(unzip -p "$tmp/meta-theme/hyprcursors/text.hlc" meta.hl)
+assert_eq "$repaired" "$repaired_again" "metadata repair was not idempotent"
+
 printf 'All smoke tests passed.\n'
